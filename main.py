@@ -815,6 +815,15 @@ def save_to_supabase(session, notices, documents):
     return ok
 
 
+# DeepSeek配置
+DEEPSEEK_API_KEY = os.environ.get("DEEPSEEK_API_KEY", "")
+DEEPSEEK_BASE_URL = "https://api.deepseek.com/v1"
+DEEPSEEK_MODEL = "deepseek-v4-flash"
+
+# 用户身份（注入DeepSeek prompt）
+USER_PROFILE = "南昌交通学院教师，入校5年，职称讲师，部门文法学院-大学英语教研室，教授科目英语-体育英语"
+
+
 def backfill_content(session):
     """补抓Supabase中content为空或缺少附件的旧记录"""
     if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
@@ -976,7 +985,177 @@ def main():
     # 8. 补抓旧记录正文（content为空的记录）
     backfill_content(session)
 
+    # 9. 8:00推送每日汇总（最近10条 + 24h/72h/一周 DeepSeek摘要）
+    current_hour = datetime.now().hour
+    if current_hour < 10:  # UTC 0:00-9:59 对应北京时间 8:00-17:59，覆盖8点那轮
+        send_daily_summary()
+
     print("[DONE] 完成")
+
+
+def send_daily_summary():
+    """8:00推送：最近10条通知/公文 + 24h/72h/一周 DeepSeek摘要"""
+    if not WECHAT_WEBHOOK:
+        print("[WARN] 未配置企业微信Webhook，跳过每日汇总")
+        return
+    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
+        print("[WARN] 未配置Supabase，跳过每日汇总")
+        return
+
+    headers = {
+        "apikey": SUPABASE_SERVICE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+    }
+
+    # 从Supabase读取最近数据
+    try:
+        notices_resp = requests.get(
+            f"{SUPABASE_URL}/rest/v1/notices?select=id,title,date,url,content&order=created_at.desc&limit=20",
+            headers=headers, timeout=30
+        )
+        docs_resp = requests.get(
+            f"{SUPABASE_URL}/rest/v1/documents?select=id,title,date,url,content&order=created_at.desc&limit=20",
+            headers=headers, timeout=30
+        )
+        all_notices = notices_resp.json() if notices_resp.status_code == 200 else []
+        all_docs = docs_resp.json() if docs_resp.status_code == 200 else []
+    except Exception as e:
+        print(f"[ERROR] 读取Supabase数据失败: {e}")
+        return
+
+    # --- 第1条：最近10条通知+公文列表 ---
+    combined = []
+    for n in all_notices:
+        combined.append({"type": "通知", "title": n.get("title", ""), "date": n.get("date", ""), "url": n.get("url", "")})
+    for d in all_docs:
+        combined.append({"type": "公文", "title": d.get("title", ""), "date": d.get("date", ""), "url": d.get("url", "")})
+    combined.sort(key=lambda x: x.get("date", ""), reverse=True)
+    top10 = combined[:10]
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    list_lines = [f"## 南昌交通学院 OA 通知日报\n> {now_str}\n"]
+    for i, item in enumerate(top10, 1):
+        date_str = f"（{item['date']}）" if item.get("date") else ""
+        list_lines.append(f"{i}. [{item['type']}] {item['title']} {date_str}")
+    if not top10:
+        list_lines.append("> 暂无数据")
+
+    _wechat_send("\n".join(list_lines))
+    print("[OK] 日报列表已推送")
+
+    # --- 第2-4条：DeepSeek摘要 ---
+    if not DEEPSEEK_API_KEY:
+        print("[WARN] 未配置DEEPSEEK_API_KEY，跳过AI摘要")
+        return
+
+    # 合并所有数据供筛选
+    all_items = []
+    for n in all_notices:
+        all_items.append({"type": "通知", **n})
+    for d in all_docs:
+        all_items.append({"type": "公文", **d})
+
+    for hours, label in [(24, "24小时"), (72, "72小时"), (168, "一周")]:
+        _send_ai_summary(all_items, hours, label)
+
+
+def _send_ai_summary(all_items, hours, label):
+    """调DeepSeek生成要闻摘要并推送企业微信"""
+    from datetime import timedelta
+
+    cutoff = datetime.now() - timedelta(hours=hours)
+    filtered = []
+    for item in all_items:
+        date_str = item.get("date", "")
+        if not date_str:
+            continue
+        try:
+            item_date = datetime.strptime(date_str.replace("/", "-"), "%Y-%m-%d")
+        except ValueError:
+            continue
+        if item_date >= cutoff:
+            filtered.append(item)
+
+    if not filtered:
+        _wechat_send(f"## {label}要闻\n> 暂无新通知/公文")
+        print(f"[OK] {label}要闻：无数据，已推送")
+        return
+
+    # 拼接内容（单条截断800字）
+    context_parts = []
+    for item in filtered:
+        part = f"[{item.get('type', '')}] {item.get('title', '')} ({item.get('date', '')})"
+        content = item.get("content", "") or ""
+        if content:
+            content = content[:800] + ("...(已截断)" if len(content) > 800 else "")
+            part += f"\n{content}"
+        context_parts.append(part)
+
+    context_text = "\n\n---\n\n".join(context_parts)
+
+    system_prompt = f"""你是南昌交通学院OA通知分析助手。
+
+用户身份：{USER_PROFILE}
+
+以下是过去{label}内的所有通知和公文，请完成以下分析：
+
+1. **要闻速览**：按重要程度列出关键通知/公文（每条用一句话概括）
+2. **重点工作判断**：学校近期在推进哪些重点工作？有哪些趋势？
+3. **注意事项**：有哪些截止日期、需要提交的材料、会议安排等需要特别关注？
+4. **行动建议**：作为文法学院大学英语教研室的讲师，我应该做哪些准备或回应？特别关注与体育英语教学、教研室工作、讲师职称相关的内容。
+
+数据如下：
+
+{context_text}
+
+请用结构化的中文回答，适当使用列表和加粗。"""
+
+    try:
+        resp = requests.post(
+            f"{DEEPSEEK_BASE_URL}/chat/completions",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {DEEPSEEK_API_KEY}"
+            },
+            json={
+                "model": DEEPSEEK_MODEL,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": f"请分析过去{label}的学校要闻"}
+                ],
+                "temperature": 0.7,
+                "max_tokens": 2000
+            },
+            timeout=60
+        )
+        data = resp.json()
+        reply = data["choices"][0]["message"]["content"]
+    except Exception as e:
+        print(f"[ERROR] DeepSeek {label}摘要失败: {e}")
+        _wechat_send(f"## {label}要闻分析\n> AI分析失败，请稍后重试")
+        return
+
+    # 推送摘要
+    summary_text = f"## {label}要闻分析\n> {datetime.now().strftime('%Y-%m-%d %H:%M')}\n\n{reply}"
+    _wechat_send(summary_text)
+    print(f"[OK] {label}要闻摘要已推送 ({len(filtered)}条数据)")
+
+
+def _wechat_send(content):
+    """发送企业微信markdown消息"""
+    if not WECHAT_WEBHOOK:
+        return
+    try:
+        resp = requests.post(
+            WECHAT_WEBHOOK,
+            json={"msgtype": "markdown", "markdown": {"content": content}},
+            timeout=30
+        )
+        data = resp.json()
+        if data.get("errcode") != 0:
+            print(f"[ERROR] 企业微信推送失败: {data.get('errmsg', '')}")
+    except Exception as e:
+        print(f"[ERROR] 企业微信推送异常: {e}")
 
 
 if __name__ == "__main__":
