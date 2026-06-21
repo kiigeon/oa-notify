@@ -22,7 +22,7 @@ DOCUMENT_API = "https://my.ncjti.edu.cn/api/info/getOADocumentList?pageNumber=1&
 
 # 邮件配置
 SMTP_SERVER = "smtp.qq.com"
-SMTP_PORT = 465
+SMTP_PORT = 587
 SMTP_USERNAME = os.environ.get("SMTP_USERNAME", "")
 SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")  # QQ邮箱授权码
 EMAIL_FROM = os.environ.get("EMAIL_FROM", "")
@@ -360,7 +360,10 @@ def send_email(subject, html_content):
     msg.attach(MIMEText(html_content, "html", "utf-8"))
 
     try:
-        server = smtplib.SMTP_SSL(SMTP_SERVER, SMTP_PORT, timeout=30)
+        server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=30)
+        server.ehlo()
+        server.starttls()
+        server.ehlo()
         server.login(SMTP_USERNAME, SMTP_PASSWORD)
         server.sendmail(EMAIL_FROM, recipients, msg.as_string())
         server.quit()
