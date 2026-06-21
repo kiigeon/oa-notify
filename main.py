@@ -31,7 +31,11 @@ EMAIL_TO = os.environ.get("EMAIL_TO", "")  # 逗号分隔多个收件人
 # 企业微信Webhook
 WECHAT_WEBHOOK = os.environ.get("WECHAT_WEBHOOK", "")
 
-# 历史记录文件（去重用）
+# Supabase配置
+SUPABASE_URL = os.environ.get("SUPABASE_URL", "")
+SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")  # service_role key
+
+# 历史记录文件（去重用，降级方案）
 HISTORY_FILE = Path(__file__).parent / "history.json"
 
 
@@ -374,6 +378,77 @@ def send_email(subject, html_content):
         return False
 
 
+def save_to_supabase(notices, documents):
+    """将新通知/公文写入Supabase数据库"""
+    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
+        return False
+
+    headers = {
+        "apikey": SUPABASE_SERVICE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+        "Content-Type": "application/json",
+        "Prefer": "resolution=merge-duplicates",  # upsert模式
+    }
+
+    ok = True
+
+    # 写入通知
+    if notices:
+        rows = []
+        for item in notices:
+            rows.append({
+                "id": extract_id(item),
+                "title": extract_title(item),
+                "date": extract_date(item),
+                "url": extract_url(item),
+                "category": "notice",
+            })
+        try:
+            resp = requests.post(
+                f"{SUPABASE_URL}/rest/v1/notices",
+                headers=headers,
+                json=rows,
+                timeout=30,
+            )
+            if resp.status_code in (200, 201):
+                print(f"[OK] 写入 {len(rows)} 条通知到Supabase")
+            else:
+                print(f"[ERROR] 写入通知失败: {resp.status_code} {resp.text[:100]}")
+                ok = False
+        except Exception as e:
+            print(f"[ERROR] Supabase通知写入异常: {e}")
+            ok = False
+
+    # 写入公文
+    if documents:
+        rows = []
+        for item in documents:
+            rows.append({
+                "id": extract_id(item),
+                "title": extract_title(item),
+                "date": extract_date(item),
+                "url": extract_url(item),
+                "category": "document",
+            })
+        try:
+            resp = requests.post(
+                f"{SUPABASE_URL}/rest/v1/documents",
+                headers=headers,
+                json=rows,
+                timeout=30,
+            )
+            if resp.status_code in (200, 201):
+                print(f"[OK] 写入 {len(rows)} 条公文到Supabase")
+            else:
+                print(f"[ERROR] 写入公文失败: {resp.status_code} {resp.text[:100]}")
+                ok = False
+        except Exception as e:
+            print(f"[ERROR] Supabase公文写入异常: {e}")
+            ok = False
+
+    return ok
+
+
 def main():
     if not OA_PASSWORD:
         print("[ERROR] 未设置OA密码，请设置环境变量 OA_PASSWORD")
@@ -436,7 +511,15 @@ def main():
             f.write(html)
         print(f"[INFO] 邮件未发送，内容已保存到 {output_file}")
 
-    # 6. 更新历史记录
+    # 6. 写入Supabase数据库
+    if SUPABASE_URL and SUPABASE_SERVICE_KEY:
+        supabase_ok = save_to_supabase(new_notices, new_documents)
+        if supabase_ok:
+            print("[OK] 通知已写入Supabase数据库")
+    else:
+        print("[WARN] 未配置Supabase，跳过数据库写入")
+
+    # 7. 更新历史记录（JSON降级去重）
     for item in new_notices:
         history.setdefault("notices", []).append(extract_id(item))
     for item in new_documents:
