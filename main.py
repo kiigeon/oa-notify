@@ -28,6 +28,9 @@ SMTP_PASSWORD = os.environ.get("SMTP_PASSWORD", "")  # QQ邮箱授权码
 EMAIL_FROM = os.environ.get("EMAIL_FROM", "")
 EMAIL_TO = os.environ.get("EMAIL_TO", "")  # 逗号分隔多个收件人
 
+# 企业微信Webhook
+WECHAT_WEBHOOK = os.environ.get("WECHAT_WEBHOOK", "")
+
 # 历史记录文件（去重用）
 HISTORY_FILE = Path(__file__).parent / "history.json"
 
@@ -284,6 +287,60 @@ h2 {{ font-size: 16px; color: #333; margin-top: 24px; }}
     return html
 
 
+def build_markdown(notices, documents):
+    """构建企业微信Markdown格式内容"""
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    lines = [f"## 南昌交通学院OA通知汇总\n> {now}\n"]
+
+    lines.append("**OA通知**")
+    if notices:
+        for item in notices:
+            title = extract_title(item)
+            date = extract_date(item)
+            date_str = f"（{date}）" if date else ""
+            lines.append(f"- {title}{date_str}")
+    else:
+        lines.append("> 暂无新通知")
+
+    lines.append("\n**最新公文**")
+    if documents:
+        for item in documents:
+            title = extract_title(item)
+            date = extract_date(item)
+            date_str = f"（{date}）" if date else ""
+            lines.append(f"- {title}{date_str}")
+    else:
+        lines.append("> 暂无新公文")
+
+    return "\n".join(lines)
+
+
+def send_wechat(notices, documents):
+    """通过企业微信Webhook推送通知"""
+    if not WECHAT_WEBHOOK:
+        print("[WARN] 未配置企业微信Webhook，跳过")
+        return False
+
+    content = build_markdown(notices, documents)
+    payload = {
+        "msgtype": "markdown",
+        "markdown": {"content": content}
+    }
+
+    try:
+        resp = requests.post(WECHAT_WEBHOOK, json=payload, timeout=30)
+        data = resp.json()
+        if data.get("errcode") == 0:
+            print("[OK] 企业微信推送成功")
+            return True
+        else:
+            print(f"[ERROR] 企业微信推送失败: {data.get('errmsg', 'unknown')}")
+            return False
+    except Exception as e:
+        print(f"[ERROR] 企业微信推送异常: {e}")
+        return False
+
+
 def send_email(subject, html_content):
     """发送邮件"""
     if not SMTP_USERNAME or not SMTP_PASSWORD or not EMAIL_FROM:
@@ -362,11 +419,12 @@ def main():
             print("[INFO] 无新通知/公文，不发邮件")
             return
 
-    # 5. 发送邮件
+    # 5. 发送邮件 + 企业微信
     today = datetime.now().strftime("%Y-%m-%d")
     subject = f"南昌交通学院OA通知汇总 ({today})"
     html = build_email_html(new_notices, new_documents)
     email_ok = send_email(subject, html)
+    wechat_ok = send_wechat(new_notices, new_documents)
 
     # 邮件发送失败时保存到本地文件（方便调试）
     if not email_ok:
