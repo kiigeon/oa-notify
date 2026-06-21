@@ -5,9 +5,12 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 import json
 import os
+import io
+import struct
+import re
 from datetime import datetime
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urljoin
 
 # ============ 配置 ============
 CAS_BASE = "https://cas.ncjti.edu.cn/cas"
@@ -210,6 +213,357 @@ def extract_url(item):
     return ""
 
 
+def extract_file_text(content_bytes, filename):
+    """从附件文件中提取纯文本，支持 PDF/DOCX/DOC/PPTX"""
+    fname_lower = filename.lower()
+
+    # PDF
+    if fname_lower.endswith(".pdf"):
+        try:
+            import pdfplumber
+            pdf = pdfplumber.open(io.BytesIO(content_bytes))
+            pages = []
+            for page in pdf.pages:
+                text = page.extract_text()
+                if text:
+                    pages.append(text)
+            pdf.close()
+            return "\n".join(pages)
+        except Exception as e:
+            return f"[PDF提取失败: {e}]"
+
+    # DOCX
+    if fname_lower.endswith(".docx"):
+        try:
+            from docx import Document
+            doc = Document(io.BytesIO(content_bytes))
+            paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
+            # 也提取表格内容
+            tables_text = []
+            for table in doc.tables:
+                for row in table.rows:
+                    row_text = " | ".join(cell.text.strip() for cell in row.cells)
+                    if row_text.strip(" |"):
+                        tables_text.append(row_text)
+            return "\n".join(paragraphs + tables_text)
+        except Exception as e:
+            return f"[DOCX提取失败: {e}]"
+
+    # PPTX
+    if fname_lower.endswith(".pptx"):
+        try:
+            from pptx import Presentation
+            prs = Presentation(io.BytesIO(content_bytes))
+            slides = []
+            for slide in prs.slides:
+                texts = []
+                for shape in slide.shapes:
+                    if hasattr(shape, "text") and shape.text.strip():
+                        texts.append(shape.text.strip())
+                if texts:
+                    slides.append("\n".join(texts))
+            return "\n".join(slides)
+        except Exception as e:
+            return f"[PPTX提取失败: {e}]"
+
+    # 旧版 .doc (OLE2格式)
+    if fname_lower.endswith(".doc"):
+        try:
+            import olefile
+            return _extract_doc_ole(content_bytes)
+        except ImportError:
+            return "[DOC提取失败: 缺少olefile库]"
+        except Exception as e:
+            return f"[DOC提取失败: {e}]"
+
+    # XLS/XLSX 简单处理
+    if fname_lower.endswith(".xlsx"):
+        try:
+            from openpyxl import load_workbook
+            wb = load_workbook(io.BytesIO(content_bytes), read_only=True)
+            rows_text = []
+            for ws in wb.worksheets:
+                for row in ws.iter_rows(max_row=50, values_only=True):
+                    row_str = " | ".join(str(c) for c in row if c is not None)
+                    if row_str.strip(" |"):
+                        rows_text.append(row_str)
+            wb.close()
+            return "\n".join(rows_text)
+        except Exception as e:
+            return f"[XLSX提取失败: {e}]"
+
+    return "[不支持的文件格式]"
+
+
+def _extract_doc_ole(content_bytes):
+    """从OLE2格式的.doc文件提取文本"""
+    import olefile
+    ole = olefile.OleFileIO(io.BytesIO(content_bytes))
+
+    if not ole.exists("WordDocument"):
+        ole.close()
+        return ""
+
+    wd = ole.openstream("WordDocument").read()
+
+    # 从WordDocument流中提取UTF-16LE中文字本
+    # 扫描连续的CJK字符段
+    segments = []
+    current = []
+
+    i = 0
+    while i < len(wd) - 1:
+        code = struct.unpack_from("<H", wd, i)[0]
+        if (0x4E00 <= code <= 0x9FFF or      # CJK统一汉字
+            0x3000 <= code <= 0x303F or        # CJK符号
+            0xFF00 <= code <= 0xFFEF or        # 全角字符
+            0x0020 <= code <= 0x007E or        # ASCII可打印
+            code in (0x000A, 0x000D, 0x0009)): # 换行/制表
+            current.append(chr(code))
+        else:
+            if len(current) > 5:
+                segments.append("".join(current))
+            current = []
+        i += 2
+
+    if len(current) > 5:
+        segments.append("".join(current))
+
+    ole.close()
+
+    # 过滤掉纯数字/符号段，保留含中文的段
+    meaningful = []
+    for seg in segments:
+        has_cjk = any("\u4e00" <= c <= "\u9fff" for c in seg)
+        if has_cjk or len(seg) > 20:
+            meaningful.append(seg)
+
+    return "\n".join(meaningful)
+
+
+def fetch_content(session, url):
+    """抓取通知/公文详情页正文+附件文本"""
+    if not url:
+        return ""
+    try:
+        full_url = url if url.startswith("http") else f"https://my.ncjti.edu.cn{url}"
+        timeout = 60 if "sso.zf" in full_url else 30
+        resp = session.get(full_url, timeout=timeout, allow_redirects=True)
+        resp.raise_for_status()
+        soup = BeautifulSoup(resp.text, "lxml")
+        base_url = resp.url.rsplit("?", 1)[0].rsplit("/", 1)[0] + "/"
+
+        # === 检测是否为公文（runflow.do）===
+        is_document = "runflow.do" in resp.url
+        
+        if is_document:
+            # 公文需要两步：先从外层页面提取隐藏字段，再请求内容页
+            return _fetch_document_content(session, soup, base_url)
+
+        # === 1. 通知：提取页面正文 ===
+        body_text = ""
+        for selector in [
+            "div.newcont",        # 通知正文
+            "div#tzggb.nrtr",     # 通知正文(带ID)
+            "div.nrtr",           # 通用正文
+            "div.article-content", "div.content", "div.detail-content",
+            "div.notice-content", "div.doc-content",
+            "div#content", "div#article", "article",
+            "div.rich-text", "div.edui-body-container",
+            "div.detail-body",
+        ]:
+            el = soup.select_one(selector)
+            if el:
+                text = el.get_text(separator="\n", strip=True)
+                if len(text) > 20:
+                    body_text = text[:5000]
+                    break
+
+        if not body_text:
+            best_text = ""
+            for tag in soup.find_all(["div", "article", "section", "td"]):
+                cls = " ".join(tag.get("class", []))
+                if any(kw in cls.lower() for kw in ["nav", "sidebar", "header", "footer", "menu", "breadcrumb"]):
+                    continue
+                text = tag.get_text(separator="\n", strip=True)
+                if len(text) > len(best_text) and len(text) > 50:
+                    best_text = text
+            body_text = best_text[:5000] if best_text else ""
+
+        # === 2. 通知：提取附件 ===
+        attachment_texts = _extract_attachments(session, soup, base_url)
+
+        # === 3. 组合 ===
+        parts = []
+        if body_text:
+            parts.append(body_text)
+        if attachment_texts:
+            parts.append("\n---附件---\n" + "\n\n".join(attachment_texts))
+
+        result = "\n\n".join(parts)
+        return result[:8000] if result else ""
+
+    except Exception as e:
+        print(f"  [WARN] fetch_content failed {url[:60]}: {e}")
+        return ""
+
+
+def _fetch_document_content(session, outer_soup, base_url):
+    """公文专用：两步抓取（外层页面→内容页→下载附件）"""
+    body_text = ""
+    attachment_texts = []
+
+    # Step 1: 从外层页面提取隐藏字段
+    gw_id_el = outer_soup.find("input", {"id": "gwxxb.id"})
+    gw_rec_el = outer_soup.find("input", {"id": "gwxxb.gw_recordid"})
+    htwj_el = outer_soup.find("input", {"id": "gwxxb.htwj_recordid"})
+
+    if not gw_id_el or not gw_rec_el:
+        return ""
+
+    gw_id = gw_id_el.get("value", "")
+    gw_recordid = gw_rec_el.get("value", "")
+    htwj_recordid = htwj_el.get("value", "") if htwj_el else ""
+
+    # Step 2: 请求内容页（获取附件链接）
+    if gw_id and gw_recordid:
+        try:
+            content_url = (
+                f"{base_url}document.do?theAction=editContent"
+                f"&recordid={gw_recordid}&gwid={gw_id}"
+                f"&canedit=no&showhj=no&isff="
+            )
+            resp3 = session.get(content_url, timeout=30, allow_redirects=True)
+            content_soup = BeautifulSoup(resp3.text, "lxml")
+
+            # 提取内容页中的附件链接
+            for a_tag in content_soup.find_all("a", href=True):
+                href = a_tag.get("href", "")
+                text = a_tag.get_text(strip=True)
+                if not href or not text or len(text) < 3:
+                    continue
+                # 公文附件链接格式: gwxxbviewhtml.do?theAction=downdoc&...
+                if "downdoc" in href:
+                    dl_url = urljoin(base_url, href)
+                    file_text = _download_and_extract(session, dl_url, text)
+                    if file_text:
+                        attachment_texts.append(f"[附件: {text}]\n{file_text}")
+                    else:
+                        attachment_texts.append(f"[附件: {text}] (提取失败)")
+        except Exception as e:
+            print(f"  [WARN] document content page failed: {e}")
+
+    # Step 3: 如果有htwj_recordid，下载公文正文文件
+    if htwj_recordid and not body_text:
+        try:
+            doc_dl_url = (
+                f"{base_url}gwxxbviewhtml.do?theAction=downdoc"
+                f"&htwj_recordid={htwj_recordid}"
+                f"&htwjimage_recordid={htwj_recordid}"
+            )
+            doc_text = _download_and_extract(session, doc_dl_url, "公文正文.doc")
+            if doc_text:
+                body_text = doc_text
+        except Exception as e:
+            print(f"  [WARN] document downdoc failed: {e}")
+
+    # 组合
+    parts = []
+    if body_text:
+        parts.append(body_text)
+    if attachment_texts:
+        parts.append("\n---附件---\n" + "\n\n".join(attachment_texts))
+
+    result = "\n\n".join(parts)
+    return result[:8000] if result else ""
+
+
+def _download_and_extract(session, url, filename):
+    """下载文件并提取文本"""
+    try:
+        dl_resp = session.get(url, timeout=30, allow_redirects=True)
+        if dl_resp.status_code != 200 or len(dl_resp.content) < 100:
+            return ""
+
+        content = dl_resp.content
+        fb = content[:4]
+
+        # 根据文件头判断格式
+        if fb[:2] == b"PK":
+            # DOCX
+            return extract_file_text(content, "file.docx")[:3000]
+        elif fb[:4] == b"\xd0\xcf\x11\xe0":
+            # DOC (OLE2)
+            return extract_file_text(content, "file.doc")[:3000]
+        elif fb[:4] == b"%PDF":
+            # PDF
+            return extract_file_text(content, "file.pdf")[:3000]
+        else:
+            # 尝试用文件名推断
+            return extract_file_text(content, filename)[:3000]
+    except Exception as e:
+        print(f"  [WARN] download failed {url[:60]}: {e}")
+        return ""
+
+
+def _extract_attachments(session, soup, base_url):
+    """从通知页面提取附件文本"""
+    attachment_texts = []
+    attach_selectors = ["div.fjtr a", "div.download a", "div#tzggb.fjtr a"]
+    attach_links = []
+    for sel in attach_selectors:
+        attach_links = soup.select(sel)
+        if attach_links:
+            break
+
+    if not attach_links:
+        for a_tag in soup.find_all("a", href=True):
+            href = a_tag["href"]
+            text = a_tag.get_text(strip=True)
+            if any(ext in text.lower() or ext in href.lower()
+                   for ext in [".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx"]):
+                attach_links.append(a_tag)
+
+    for a_tag in attach_links[:5]:
+        href = a_tag.get("href", "")
+        filename = a_tag.get_text(strip=True)
+        if not href or not filename:
+            continue
+
+        download_url = urljoin(base_url, href)
+
+        ext = ""
+        for e in [".pdf", ".docx", ".doc", ".xlsx", ".xls", ".pptx", ".ppt"]:
+            if e in filename.lower() or e in download_url.lower():
+                ext = e
+                break
+
+        if not ext:
+            continue
+
+        try:
+            dl_resp = session.get(download_url, timeout=30, allow_redirects=True)
+            if dl_resp.status_code != 200 or len(dl_resp.content) < 100:
+                attachment_texts.append(f"[附件: {filename}] (下载失败)")
+                continue
+
+            file_text = extract_file_text(dl_resp.content, filename)
+            if len(file_text) > 3000:
+                file_text = file_text[:3000] + "...[截断]"
+
+            if file_text and not file_text.startswith("["):
+                attachment_texts.append(f"[附件: {filename}]\n{file_text}")
+            elif file_text:
+                attachment_texts.append(f"[附件: {filename}] {file_text}")
+            else:
+                attachment_texts.append(f"[附件: {filename}] (无文本内容)")
+
+        except Exception as e:
+            attachment_texts.append(f"[附件: {filename}] (提取失败: {e})")
+
+    return attachment_texts
+
+
 def filter_new(items, history_key, history):
     """过滤出新的、未推送过的条目"""
     existing_ids = set(history.get(history_key, []))
@@ -378,8 +732,8 @@ def send_email(subject, html_content):
         return False
 
 
-def save_to_supabase(notices, documents):
-    """将新通知/公文写入Supabase数据库"""
+def save_to_supabase(session, notices, documents):
+    """将新通知/公文写入Supabase数据库（含正文）"""
     if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
         return False
 
@@ -392,17 +746,23 @@ def save_to_supabase(notices, documents):
 
     ok = True
 
-    # 写入通知
+    # 写入通知（含正文）
     if notices:
         rows = []
         for item in notices:
+            url = extract_url(item)
+            content = fetch_content(session, url) if url else ""
             rows.append({
                 "id": extract_id(item),
                 "title": extract_title(item),
                 "date": extract_date(item),
-                "url": extract_url(item),
+                "url": url,
                 "category": "notice",
+                "content": content,
             })
+            title = extract_title(item)
+            has_content = "Y" if content else "N"
+            print(f"  notice [{has_content}] {title[:30]}")
         try:
             resp = requests.post(
                 f"{SUPABASE_URL}/rest/v1/notices",
@@ -419,17 +779,23 @@ def save_to_supabase(notices, documents):
             print(f"[ERROR] Supabase通知写入异常: {e}")
             ok = False
 
-    # 写入公文
+    # 写入公文（含正文）
     if documents:
         rows = []
         for item in documents:
+            url = extract_url(item)
+            content = fetch_content(session, url) if url else ""
             rows.append({
                 "id": extract_id(item),
                 "title": extract_title(item),
                 "date": extract_date(item),
-                "url": extract_url(item),
+                "url": url,
                 "category": "document",
+                "content": content,
             })
+            title = extract_title(item)
+            has_content = "Y" if content else "N"
+            print(f"  document [{has_content}] {title[:30]}")
         try:
             resp = requests.post(
                 f"{SUPABASE_URL}/rest/v1/documents",
@@ -447,6 +813,79 @@ def save_to_supabase(notices, documents):
             ok = False
 
     return ok
+
+
+def backfill_content(session):
+    """补抓Supabase中content为空或缺少附件的旧记录"""
+    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
+        return
+
+    headers = {
+        "apikey": SUPABASE_SERVICE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+    }
+    update_headers = {
+        "apikey": SUPABASE_SERVICE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+        "Content-Type": "application/json",
+        "Prefer": "resolution=merge-duplicates",
+    }
+
+    for table in ["notices", "documents"]:
+        try:
+            # 查询content为空 或 content中无附件标记的记录（需要补抓附件）
+            resp = requests.get(
+                f"{SUPABASE_URL}/rest/v1/{table}?select=id,url,content&limit=50",
+                headers=headers,
+                timeout=30,
+            )
+            if resp.status_code != 200:
+                print(f"[WARN] 查询{table}失败: {resp.status_code}")
+                continue
+
+            all_items = resp.json()
+            # 筛选需要补抓的：content为空 或 没有附件内容
+            need_backfill = []
+            for item in all_items:
+                content = item.get("content", "") or ""
+                url = item.get("url", "")
+                if not url:
+                    continue
+                # content为空 或 有正文但没有附件（正文和附件组合后的格式）
+                if not content:
+                    need_backfill.append(("empty", item))
+                elif "附件" not in content and "---附件---" not in content:
+                    # 有正文但没附件，可能需要重新抓取
+                    need_backfill.append(("no_attach", item))
+
+            if not need_backfill:
+                print(f"[INFO] {table}: 无需补抓")
+                continue
+
+            empty_count = sum(1 for t, _ in need_backfill if t == "empty")
+            no_attach_count = sum(1 for t, _ in need_backfill if t == "no_attach")
+            print(f"[INFO] {table}: {empty_count}条空正文, {no_attach_count}条缺附件, 开始补抓...")
+
+            for reason, item in need_backfill:
+                item_id = item["id"]
+                url = item.get("url", "")
+
+                content = fetch_content(session, url)
+                if content:
+                    patch_resp = requests.patch(
+                        f"{SUPABASE_URL}/rest/v1/{table}?id=eq.{item_id}",
+                        headers=update_headers,
+                        json={"content": content},
+                        timeout=30,
+                    )
+                    status = "OK" if patch_resp.status_code in (200, 204) else f"ERR({patch_resp.status_code})"
+                    has_attach = "A" if "附件" in content else "-"
+                    print(f"  backfill {item_id[:12]}... [{status}{has_attach}] {content[:50]}...")
+                else:
+                    print(f"  backfill {item_id[:12]}... [SKIP] no content")
+
+        except Exception as e:
+            print(f"[ERROR] {table}补抓异常: {e}")
 
 
 def main():
@@ -494,7 +933,9 @@ def main():
             new_documents = all_documents
             print("[INFO] 首次运行，推送当前所有条目")
         else:
-            print("[INFO] 无新通知/公文，不发邮件")
+            print("[INFO] 无新通知/公文，跳过推送，检查补抓...")
+            backfill_content(session)
+            print("[DONE] 完成")
             return
 
     # 5. 发送邮件 + 企业微信
@@ -513,7 +954,7 @@ def main():
 
     # 6. 写入Supabase数据库
     if SUPABASE_URL and SUPABASE_SERVICE_KEY:
-        supabase_ok = save_to_supabase(new_notices, new_documents)
+        supabase_ok = save_to_supabase(session, new_notices, new_documents)
         if supabase_ok:
             print("[OK] 通知已写入Supabase数据库")
     else:
@@ -531,6 +972,10 @@ def main():
             history[key] = history[key][-500:]
 
     save_history(history)
+
+    # 8. 补抓旧记录正文（content为空的记录）
+    backfill_content(session)
+
     print("[DONE] 完成")
 
 

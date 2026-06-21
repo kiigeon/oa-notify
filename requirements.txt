@@ -1,0 +1,8 @@
+requests
+beautifulsoup4
+lxml
+pdfplumber
+python-docx
+olefile
+python-pptx
+openpyxl
