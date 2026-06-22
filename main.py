@@ -1108,7 +1108,7 @@ def _send_ai_summary(all_items, hours, label):
 
 {context_text}
 
-请用结构化的中文回答，适当使用列表和加粗。"""
+请用结构化的中文回答，适当使用列表和加粗。**字数控制在400字以内，言简意赅，只给结论和关键信息。**如需详细了解，请前往网页端追问。"""
 
     try:
         resp = requests.post(
@@ -1124,7 +1124,7 @@ def _send_ai_summary(all_items, hours, label):
                     {"role": "user", "content": f"请分析过去{label}的学校要闻"}
                 ],
                 "temperature": 0.7,
-                "max_tokens": 2000
+                "max_tokens": 800
             },
             timeout=60
         )
