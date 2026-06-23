@@ -296,49 +296,127 @@ def extract_file_text(content_bytes, filename):
 
 
 def _extract_doc_ole(content_bytes):
-    """从OLE2格式的.doc文件提取文本"""
+    """从OLE2格式的.doc文件提取文本（支持WPS格式）"""
     import olefile
     ole = olefile.OleFileIO(io.BytesIO(content_bytes))
 
-    if not ole.exists("WordDocument"):
-        ole.close()
-        return ""
+    text = ""
 
-    wd = ole.openstream("WordDocument").read()
+    # 先尝试从WordDocument流提取
+    if ole.exists("WordDocument"):
+        wd = ole.openstream("WordDocument").read()
 
-    # 从WordDocument流中提取UTF-16LE中文字本
-    # 扫描连续的CJK字符段
-    segments = []
-    current = []
+        # 从WordDocument流中提取UTF-16LE中文文本
+        # 扫描连续的CJK字符段
+        segments = []
+        current = []
 
-    i = 0
-    while i < len(wd) - 1:
-        code = struct.unpack_from("<H", wd, i)[0]
-        if (0x4E00 <= code <= 0x9FFF or      # CJK统一汉字
-            0x3000 <= code <= 0x303F or        # CJK符号
-            0xFF00 <= code <= 0xFFEF or        # 全角字符
-            0x0020 <= code <= 0x007E or        # ASCII可打印
-            code in (0x000A, 0x000D, 0x0009)): # 换行/制表
-            current.append(chr(code))
-        else:
-            if len(current) > 5:
-                segments.append("".join(current))
-            current = []
-        i += 2
+        i = 0
+        while i < len(wd) - 1:
+            code = struct.unpack_from("<H", wd, i)[0]
+            if (0x4E00 <= code <= 0x9FFF or      # CJK统一汉字
+                0x3000 <= code <= 0x303F or        # CJK符号
+                0xFF00 <= code <= 0xFFEF or        # 全角字符
+                0x0020 <= code <= 0x007E or        # ASCII可打印
+                code in (0x000A, 0x000D, 0x0009)): # 换行/制表
+                current.append(chr(code))
+            else:
+                if len(current) > 5:
+                    segments.append("".join(current))
+                current = []
+            i += 2
 
-    if len(current) > 5:
-        segments.append("".join(current))
+        if len(current) > 5:
+            segments.append("".join(current))
+
+        # 过滤掉纯数字/符号段，保留含中文的段
+        meaningful = []
+        for seg in segments:
+            has_cjk = any("\u4e00" <= c <= "\u9fff" for c in seg)
+            if has_cjk or len(seg) > 20:
+                meaningful.append(seg)
+
+        text = "\n".join(meaningful)
+
+    # WPS格式：正文在Data流中（WordDocument流可能为空或只有格式数据）
+    # 当WordDocument流提取不到有效文本时，尝试从Data流提取
+    if not text and ole.exists("Data"):
+        data_stream = ole.openstream("Data").read()
+        segments = []
+        current = []
+        i = 0
+        while i < len(data_stream) - 1:
+            code = struct.unpack_from("<H", data_stream, i)[0]
+            if (0x4E00 <= code <= 0x9FFF or
+                0x3000 <= code <= 0x303F or
+                0xFF00 <= code <= 0xFFEF or
+                0x0020 <= code <= 0x007E or
+                code in (0x000A, 0x000D, 0x0009)):
+                current.append(chr(code))
+            else:
+                if len(current) > 5:
+                    segments.append("".join(current))
+                current = []
+            i += 2
+
+        if len(current) > 5:
+            segments.append("".join(current))
+
+        meaningful = []
+        for seg in segments:
+            has_cjk = any("\u4e00" <= c <= "\u9fff" for c in seg)
+            if has_cjk or len(seg) > 20:
+                meaningful.append(seg)
+
+        text = "\n".join(meaningful)
 
     ole.close()
 
-    # 过滤掉纯数字/符号段，保留含中文的段
-    meaningful = []
-    for seg in segments:
-        has_cjk = any("\u4e00" <= c <= "\u9fff" for c in seg)
-        if has_cjk or len(seg) > 20:
-            meaningful.append(seg)
+    # 尝试用libreoffice转换后提取（适用于WPS图片型文档等复杂格式）
+    if not text:
+        text = _extract_doc_via_libreoffice(content_bytes)
 
-    return "\n".join(meaningful)
+    return text
+
+
+def _extract_doc_via_libreoffice(content_bytes):
+    """用libreoffice将DOC转为DOCX后提取文本（仅GitHub Actions ubuntu环境可用）"""
+    import subprocess
+    import tempfile
+    import os
+
+    try:
+        # 检查libreoffice是否可用
+        result = subprocess.run(
+            ["libreoffice", "--version"],
+            capture_output=True, text=True, timeout=5
+        )
+        if result.returncode != 0:
+            return ""
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return ""
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        doc_path = os.path.join(tmpdir, "input.doc")
+        with open(doc_path, "wb") as f:
+            f.write(content_bytes)
+
+        try:
+            # 转换为DOCX
+            subprocess.run(
+                ["libreoffice", "--headless", "--convert-to", "docx", "--outdir", tmpdir, doc_path],
+                capture_output=True, text=True, timeout=30
+            )
+            docx_path = os.path.join(tmpdir, "input.docx")
+            if not os.path.exists(docx_path):
+                return ""
+
+            with open(docx_path, "rb") as f:
+                docx_content = f.read()
+
+            return extract_file_text(docx_content, "input.docx")[:3000]
+        except Exception:
+            return ""
 
 
 def fetch_content(session, url):
@@ -910,16 +988,19 @@ def backfill_content(session):
                 continue
 
             all_items = resp.json()
-            # 筛选需要补抓的：content为空 或 没有附件内容
+            # 筛选需要补抓的：content为空 / 没有附件内容 / 附件提取失败
             need_backfill = []
             for item in all_items:
                 content = item.get("content", "") or ""
                 url = item.get("url", "")
                 if not url:
                     continue
-                # content为空 或 有正文但没有附件（正文和附件组合后的格式）
+                # content为空
                 if not content:
                     need_backfill.append(("empty", item))
+                elif "提取失败" in content or "下载失败" in content:
+                    # 附件或正文提取失败，需要重试
+                    need_backfill.append(("extract_fail", item))
                 elif "附件" not in content and "---附件---" not in content:
                     # 有正文但没附件，可能需要重新抓取
                     need_backfill.append(("no_attach", item))
@@ -930,7 +1011,8 @@ def backfill_content(session):
 
             empty_count = sum(1 for t, _ in need_backfill if t == "empty")
             no_attach_count = sum(1 for t, _ in need_backfill if t == "no_attach")
-            print(f"[INFO] {table}: {empty_count}条空正文, {no_attach_count}条缺附件, 开始补抓...")
+            fail_count = sum(1 for t, _ in need_backfill if t == "extract_fail")
+            print(f"[INFO] {table}: {empty_count}条空正文, {no_attach_count}条缺附件, {fail_count}条提取失败, 开始补抓...")
 
             for reason, item in need_backfill:
                 item_id = item["id"]
@@ -945,7 +1027,9 @@ def backfill_content(session):
                         timeout=30,
                     )
                     status = "OK" if patch_resp.status_code in (200, 204) else f"ERR({patch_resp.status_code})"
-                    has_attach = "A" if "附件" in content else "-"
+                    # 判断是否有成功附件（排除提取失败/下载失败的）
+                    has_real_attach = ("附件" in content and "提取失败" not in content and "下载失败" not in content)
+                    has_attach = "A" if has_real_attach else "-"
                     print(f"  backfill {item_id[:12]}... [{status}{has_attach}] {content[:50]}...")
                 else:
                     print(f"  backfill {item_id[:12]}... [SKIP] no content")
