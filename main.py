@@ -438,15 +438,6 @@ def _fetch_document_content(session, outer_soup, base_url):
             resp3 = session.get(content_url, timeout=30, allow_redirects=True)
             content_soup = BeautifulSoup(resp3.text, "lxml")
 
-            # 调试：打印内容页中的所有链接
-            all_links = content_soup.find_all("a", href=True)
-            print(f"  [DEBUG] content page links: {len(all_links)}")
-            for a in all_links:
-                h = a.get("href", "")
-                t = a.get_text(strip=True)
-                if h and len(t) > 2:
-                    print(f"  [DEBUG] link: href={h[:80]} text={t[:30]}")
-
             # 先提取内容页正文（公文正文可能直接在内容页中）
             if not body_text:
                 for selector in ["div.nrtr", "div.newcont", "div#content", "div.content"]:
