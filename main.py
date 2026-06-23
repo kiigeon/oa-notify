@@ -531,12 +531,8 @@ def _fetch_document_content(session, outer_soup, base_url):
     if attachment_texts:
         parts.append("\n---附件---\n" + "\n\n".join(attachment_texts))
 
-        result = "\n\n".join(parts)
-        return result[:8000] if result else ""
-
-    except Exception as e:
-        print(f"  [WARN] fetch_content failed {url[:60]}: {e}")
-        return ""
+    result = "\n\n".join(parts)
+    return result[:8000] if result else ""
 
 
 def _download_and_extract(session, url, filename):
