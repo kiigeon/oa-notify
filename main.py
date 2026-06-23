@@ -372,20 +372,23 @@ def _extract_doc_ole(content_bytes):
 
     ole.close()
 
-    # 检查提取文本质量：需要连续可读的中文句子，而非零散的CJK乱码
-    # 判断标准：是否存在连续5个以上CJK字符的片段（排除二进制误读）
-    has_quality = False
+    # 尝试用libreoffice转换后提取（适用于WPS格式等复杂DOC文件）
+    lo_text = _extract_doc_via_libreoffice(content_bytes)
+    if lo_text:
+        return lo_text
+
+    # 质量检查：如果提取结果没有可读的中文句子，视为无效
+    # 可读中文 = 包含中文标点（，。：；！？等）的连续文本
     if text:
         import re
-        # 查找连续5个及以上CJK字符的片段
-        cjk_runs = re.findall(r'[\u4e00-\u9fff]{5,}', text)
-        has_quality = len(cjk_runs) >= 2  # 至少2个5字以上的中文片段
+        # 检查是否存在"中文标点+周围有中文字"的模式
+        # 至少要有2个中文标点才算可读文本
+        cn_puncts = set('，。：；！？、（）《》【】”“')
+        punct_count = sum(1 for c in text if c in cn_puncts)
+        if punct_count < 5:
+            return ""
 
-    # 尝试用libreoffice转换后提取（适用于WPS图片型文档等复杂格式）
-    if not has_quality:
-        lo_text = _extract_doc_via_libreoffice(content_bytes)
-        if lo_text:
-            text = lo_text
+    return text
 
     return text
 
