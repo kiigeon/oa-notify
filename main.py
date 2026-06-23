@@ -353,8 +353,10 @@ def fetch_content(session, url):
         soup = BeautifulSoup(resp.text, "lxml")
         base_url = resp.url.rsplit("?", 1)[0].rsplit("/", 1)[0] + "/"
 
-        # === 检测是否为公文（runflow.do）===
-        is_document = "runflow.do" in resp.url
+        # === 检测是否为公文页面 ===
+        # runflow.do: 标准公文页面（iframe嵌套内容页）
+        # gwxxb.do: 另一种公文页面（可能直接显示内容或也有iframe）
+        is_document = "runflow.do" in resp.url or "gwxxb.do" in resp.url
         
         if is_document:
             # 公文需要两步：先从外层页面提取隐藏字段，再请求内容页
@@ -400,8 +402,48 @@ def fetch_content(session, url):
         if attachment_texts:
             parts.append("\n---附件---\n" + "\n\n".join(attachment_texts))
 
-        result = "\n\n".join(parts)
-        return result[:8000] if result else ""
+    result = "\n\n".join(parts)
+    return result[:8000] if result else ""
+
+
+def _extract_as_notice(session, soup, base_url):
+    """公文页面 fallback：用通知的逻辑提取正文+附件"""
+    body_text = ""
+    for selector in [
+        "div.newcont", "div#tzggb.nrtr", "div.nrtr",
+        "div.article-content", "div.content", "div.detail-content",
+        "div.notice-content", "div.doc-content",
+        "div#content", "div#article", "article",
+        "div.rich-text", "div.edui-body-container", "div.detail-body",
+    ]:
+        el = soup.select_one(selector)
+        if el:
+            text = el.get_text(separator="\n", strip=True)
+            if len(text) > 20:
+                body_text = text[:5000]
+                break
+
+    if not body_text:
+        best_text = ""
+        for tag in soup.find_all(["div", "article", "section", "td"]):
+            cls = " ".join(tag.get("class", []))
+            if any(kw in cls.lower() for kw in ["nav", "sidebar", "header", "footer", "menu", "breadcrumb"]):
+                continue
+            text = tag.get_text(separator="\n", strip=True)
+            if len(text) > len(best_text) and len(text) > 50:
+                best_text = text
+        body_text = best_text[:5000] if best_text else ""
+
+    attachment_texts = _extract_attachments(session, soup, base_url)
+
+    parts = []
+    if body_text:
+        parts.append(body_text)
+    if attachment_texts:
+        parts.append("\n---附件---\n" + "\n\n".join(attachment_texts))
+
+    result = "\n\n".join(parts)
+    return result[:8000] if result else ""
 
     except Exception as e:
         print(f"  [WARN] fetch_content failed {url[:60]}: {e}")
@@ -419,7 +461,9 @@ def _fetch_document_content(session, outer_soup, base_url):
     htwj_el = outer_soup.find("input", {"id": "gwxxb.htwj_recordid"})
 
     if not gw_id_el or not gw_rec_el:
-        return ""
+        # gwxxb.do?viewNewOne 格式的公文页面可能没有这些隐藏字段
+        # fallback: 尝试用通知逻辑提取正文+附件
+        return _extract_as_notice(session, outer_soup, base_url)
 
     gw_id = gw_id_el.get("value", "")
     gw_recordid = gw_rec_el.get("value", "")
