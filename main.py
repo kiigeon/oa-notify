@@ -372,9 +372,18 @@ def _extract_doc_ole(content_bytes):
 
     ole.close()
 
+    # 检查提取文本质量：至少要有一定比例的可读中文
+    # 如果提取出来的全是乱码/URL/二进制残留，视为无效
+    has_quality = False
+    if text:
+        cjk_count = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
+        has_quality = cjk_count >= 10  # 至少10个CJK字符才算有质量
+
     # 尝试用libreoffice转换后提取（适用于WPS图片型文档等复杂格式）
-    if not text:
-        text = _extract_doc_via_libreoffice(content_bytes)
+    if not has_quality:
+        lo_text = _extract_doc_via_libreoffice(content_bytes)
+        if lo_text:
+            text = lo_text
 
     return text
 
