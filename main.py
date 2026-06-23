@@ -426,15 +426,36 @@ def _fetch_document_content(session, outer_soup, base_url):
     htwj_recordid = htwj_el.get("value", "") if htwj_el else ""
 
     # Step 2: 请求内容页（获取附件链接）
-    if gw_id and gw_recordid:
+    # 实际iframe src格式: document.do?theAction=editContent&gwid={gw_id}&canedit=no&showhj=no&fullScreen=no&isff=yes
+    # isff=yes 表示显示附件，fullScreen=no 非全屏模式
+    if gw_id:
         try:
             content_url = (
                 f"{base_url}document.do?theAction=editContent"
-                f"&recordid={gw_recordid}&gwid={gw_id}"
-                f"&canedit=no&showhj=no&isff="
+                f"&gwid={gw_id}"
+                f"&canedit=no&showhj=no&fullScreen=no&isff=yes"
             )
             resp3 = session.get(content_url, timeout=30, allow_redirects=True)
             content_soup = BeautifulSoup(resp3.text, "lxml")
+
+            # 调试：打印内容页中的所有链接
+            all_links = content_soup.find_all("a", href=True)
+            print(f"  [DEBUG] content page links: {len(all_links)}")
+            for a in all_links:
+                h = a.get("href", "")
+                t = a.get_text(strip=True)
+                if h and len(t) > 2:
+                    print(f"  [DEBUG] link: href={h[:80]} text={t[:30]}")
+
+            # 先提取内容页正文（公文正文可能直接在内容页中）
+            if not body_text:
+                for selector in ["div.nrtr", "div.newcont", "div#content", "div.content"]:
+                    el = content_soup.select_one(selector)
+                    if el:
+                        text = el.get_text(separator="\n", strip=True)
+                        if len(text) > 20:
+                            body_text = text[:5000]
+                            break
 
             # 提取内容页中的附件链接
             for a_tag in content_soup.find_all("a", href=True):
@@ -443,7 +464,8 @@ def _fetch_document_content(session, outer_soup, base_url):
                 if not href or not text or len(text) < 3:
                     continue
                 # 公文附件链接格式: gwxxbviewhtml.do?theAction=downdoc&...
-                if "downdoc" in href:
+                # 或者直接包含下载关键词
+                if "downdoc" in href or "download" in href.lower():
                     dl_url = urljoin(base_url, href)
                     file_text = _download_and_extract(session, dl_url, text)
                     if file_text:
