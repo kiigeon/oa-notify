@@ -372,12 +372,14 @@ def _extract_doc_ole(content_bytes):
 
     ole.close()
 
-    # 检查提取文本质量：至少要有一定比例的可读中文
-    # 如果提取出来的全是乱码/URL/二进制残留，视为无效
+    # 检查提取文本质量：需要连续可读的中文句子，而非零散的CJK乱码
+    # 判断标准：是否存在连续5个以上CJK字符的片段（排除二进制误读）
     has_quality = False
     if text:
-        cjk_count = sum(1 for c in text if "\u4e00" <= c <= "\u9fff")
-        has_quality = cjk_count >= 10  # 至少10个CJK字符才算有质量
+        import re
+        # 查找连续5个及以上CJK字符的片段
+        cjk_runs = re.findall(r'[\u4e00-\u9fff]{5,}', text)
+        has_quality = len(cjk_runs) >= 2  # 至少2个5字以上的中文片段
 
     # 尝试用libreoffice转换后提取（适用于WPS图片型文档等复杂格式）
     if not has_quality:
