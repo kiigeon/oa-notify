@@ -1097,7 +1097,9 @@ def main():
             new_documents = all_documents
             print("[INFO] 首次运行，推送当前所有条目")
         else:
-            print("[INFO] 无新通知/公文，跳过推送，检查补抓...")
+            now_str = datetime.now().strftime("%m-%d %H:%M")
+            _wechat_send(f"## OA通知检查 ({now_str})\n> 暂无新通知/公文，程序运行正常 ✅")
+            print("[INFO] 无新通知/公文，已推送状态消息，检查补抓...")
             backfill_content(session)
             print("[DONE] 完成")
             return
