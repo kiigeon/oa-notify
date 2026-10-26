@@ -1,0 +1,20 @@
+name: Probe OA Source API
+
+on:
+  workflow_dispatch:
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Install deps
+        run: pip install -r requirements.txt
+      - name: Run probe
+        env:
+          OA_USERNAME: ${{ secrets.OA_USERNAME }}
+          OA_PASSWORD: ${{ secrets.OA_PASSWORD }}
+        run: python probe_backfill.py
