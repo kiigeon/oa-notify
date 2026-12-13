@@ -5,10 +5,11 @@ from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 import json
 import os
+import time
 import io
 import struct
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import quote, urljoin
 
@@ -713,6 +714,95 @@ def _extract_attachments(session, soup, base_url):
     return attachment_texts
 
 
+RECENT_DAYS = 45
+
+
+def parse_item_date(item):
+    """把条目的日期字段解析成 datetime，解析失败返回 None"""
+    d = (extract_date(item) or "").strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d",
+                "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(d[:19], fmt)
+        except Exception:
+            continue
+    return None
+
+
+def filter_recent(items, days=RECENT_DAYS):
+    """只保留最近 days 天内的条目；日期解析失败的保守保留"""
+    cutoff = datetime.now() - timedelta(days=days)
+    out = []
+    for item in items:
+        dt = parse_item_date(item)
+        if dt is None or dt >= cutoff:
+            out.append(item)
+    return out
+
+
+def item_key(item):
+    return f"{extract_title(item)}|{extract_date(item)}"
+
+
+def fetch_db_keys():
+    """读取库内全部 title|date 去重键（用于避免重复入库）"""
+    keys = set()
+    if not SUPABASE_URL or not SUPABASE_SERVICE_KEY:
+        return keys
+    headers = {
+        "apikey": SUPABASE_SERVICE_KEY,
+        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+    }
+    for table in ("notices", "documents"):
+        offset = 0
+        while True:
+            try:
+                resp = requests.get(
+                    f"{SUPABASE_URL}/rest/v1/{table}?select=title,date&limit=1000&offset={offset}",
+                    headers=headers, timeout=60,
+                )
+                if resp.status_code != 200:
+                    print(f"[WARN] 读取库内{table}去重键失败: {resp.status_code}")
+                    break
+                batch = resp.json()
+                for r in batch:
+                    keys.add(f"{r.get('title', '')}|{r.get('date', '')}")
+                if len(batch) < 1000:
+                    break
+                offset += 1000
+            except Exception as e:
+                print(f"[WARN] 读取库内{table}去重键异常: {e}")
+                break
+    return keys
+
+
+def post_rows(table, rows, headers, batch_size=100):
+    """分批 upsert，失败重试，返回是否全部成功"""
+    total = len(rows)
+    ok = True
+    batches = (total + batch_size - 1) // batch_size
+    for i in range(0, total, batch_size):
+        batch = rows[i:i + batch_size]
+        success = False
+        for attempt in range(3):
+            try:
+                resp = requests.post(
+                    f"{SUPABASE_URL}/rest/v1/{table}",
+                    headers=headers, json=batch, timeout=60,
+                )
+                if resp.status_code in (200, 201):
+                    success = True
+                    break
+                print(f"[WARN] {table} 第{i // batch_size + 1}批 返回 {resp.status_code}: {resp.text[:100]}")
+            except Exception as e:
+                print(f"[WARN] {table} 第{i // batch_size + 1}批 异常(第{attempt + 1}次): {e}")
+            time.sleep(2 * (attempt + 1))
+        if not success:
+            ok = False
+    print(f"[{'OK' if ok else 'ERROR'}] {table} 写入 {total} 条，分 {max(1, batches)} 批")
+    return ok
+
+
 def filter_new(items, history_key, history):
     """过滤出新的、未推送过的条目"""
     existing_ids = set(history.get(history_key, []))
@@ -912,20 +1002,8 @@ def save_to_supabase(session, notices, documents):
             title = extract_title(item)
             has_content = "Y" if content else "N"
             print(f"  notice [{has_content}] {title[:30]}")
-        try:
-            resp = requests.post(
-                f"{SUPABASE_URL}/rest/v1/notices",
-                headers=headers,
-                json=rows,
-                timeout=30,
-            )
-            if resp.status_code in (200, 201):
-                print(f"[OK] 写入 {len(rows)} 条通知到Supabase")
-            else:
-                print(f"[ERROR] 写入通知失败: {resp.status_code} {resp.text[:100]}")
-                ok = False
-        except Exception as e:
-            print(f"[ERROR] Supabase通知写入异常: {e}")
+        if not post_rows("notices", rows, headers):
+            print("[ERROR] 通知写入未全部成功")
             ok = False
 
     # 写入公文（含正文）
@@ -945,20 +1023,8 @@ def save_to_supabase(session, notices, documents):
             title = extract_title(item)
             has_content = "Y" if content else "N"
             print(f"  document [{has_content}] {title[:30]}")
-        try:
-            resp = requests.post(
-                f"{SUPABASE_URL}/rest/v1/documents",
-                headers=headers,
-                json=rows,
-                timeout=30,
-            )
-            if resp.status_code in (200, 201):
-                print(f"[OK] 写入 {len(rows)} 条公文到Supabase")
-            else:
-                print(f"[ERROR] 写入公文失败: {resp.status_code} {resp.text[:100]}")
-                ok = False
-        except Exception as e:
-            print(f"[ERROR] Supabase公文写入异常: {e}")
+        if not post_rows("documents", rows, headers):
+            print("[ERROR] 公文写入未全部成功")
             ok = False
 
     return ok
@@ -1083,8 +1149,14 @@ def main():
 
     # 4. 过滤新条目（去重）
     history = load_history()
-    new_notices = filter_new(all_notices, "notices", history)
-    new_documents = filter_new(all_documents, "documents", history)
+    db_keys = fetch_db_keys()
+    recent_notices = filter_recent(all_notices)
+    recent_documents = filter_recent(all_documents)
+    new_notices = [n for n in filter_new(recent_notices, "notices", history)
+                   if item_key(n) not in db_keys]
+    new_documents = [d for d in filter_new(recent_documents, "documents", history)
+                     if item_key(d) not in db_keys]
+    print(f"[INFO] 窗口内通知: {len(recent_notices)} / 公文: {len(recent_documents)}；库内去重键: {len(db_keys)}")
 
     print(f"[INFO] 新通知: {len(new_notices)} 条, 新公文: {len(new_documents)} 条")
 
@@ -1093,9 +1165,9 @@ def main():
 
     if not new_notices and not new_documents:
         if is_first_run:
-            new_notices = all_notices
-            new_documents = all_documents
-            print("[INFO] 首次运行，推送当前所有条目")
+            new_notices = [n for n in filter_recent(all_notices) if item_key(n) not in db_keys]
+            new_documents = [d for d in filter_recent(all_documents) if item_key(d) not in db_keys]
+            print("[INFO] 首次运行，推送窗口内所有条目")
         else:
             now_str = datetime.now().strftime("%m-%d %H:%M")
             _wechat_send(f"## OA通知检查 ({now_str})\n> 暂无新通知/公文，程序运行正常 ✅")
@@ -1123,6 +1195,9 @@ def main():
         supabase_ok = save_to_supabase(session, new_notices, new_documents)
         if supabase_ok:
             print("[OK] 通知已写入Supabase数据库")
+        else:
+            print("[WARN] Supabase写入未全部成功，保留history不更新，下次运行自动重试")
+            return
     else:
         print("[WARN] 未配置Supabase，跳过数据库写入")
 
