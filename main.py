@@ -919,23 +919,26 @@ def send_wechat(notices, documents):
         return False
 
     content = build_markdown(notices, documents)
-    payload = {
-        "msgtype": "markdown",
-        "markdown": {"content": content}
-    }
-
-    try:
-        resp = requests.post(WECHAT_WEBHOOK, json=payload, timeout=30)
-        data = resp.json()
-        if data.get("errcode") == 0:
-            print("[OK] 企业微信推送成功")
-            return True
-        else:
-            print(f"[ERROR] 企业微信推送失败: {data.get('errmsg', 'unknown')}")
-            return False
-    except Exception as e:
-        print(f"[ERROR] 企业微信推送异常: {e}")
+    pieces = _split_markdown(content)
+    if not pieces:
+        print("[WARN] 企业微信内容为空，跳过")
         return False
+    total = len(pieces)
+    if total > 1:
+        pieces = [f"({i + 1}/{total}){chr(10)}{p}" for i, p in enumerate(pieces)]
+    ok = True
+    for i, piece in enumerate(pieces):
+        if not _wechat_send(piece):
+            # 单段失败重试一次
+            time.sleep(2)
+            if not _wechat_send(piece):
+                ok = False
+        time.sleep(1)
+    if ok:
+        print(f"[OK] 企业微信推送成功（{total} 段）")
+    else:
+        print(f"[ERROR] 企业微信推送部分失败（共{total}段）")
+    return ok
 
 
 def send_email(subject, html_content):
@@ -956,19 +959,31 @@ def send_email(subject, html_content):
 
     msg.attach(MIMEText(html_content, "html", "utf-8"))
 
-    try:
-        server = smtplib.SMTP(SMTP_SERVER, SMTP_PORT, timeout=30)
-        server.ehlo()
-        server.starttls()
-        server.ehlo()
-        server.login(SMTP_USERNAME, SMTP_PASSWORD)
-        server.sendmail(EMAIL_FROM, recipients, msg.as_string())
-        server.quit()
-        print(f"[OK] 邮件发送成功 -> {', '.join(recipients)}")
-        return True
-    except Exception as e:
-        print(f"[ERROR] 邮件发送失败: {e}")
-        return False
+    candidates = [
+        ("smtp-ssl-465", "ssl", SMTP_SERVER, 465),
+        ("smtp-tls-587", "tls", SMTP_SERVER, 587),
+        ("smtp-ssl-587", "ssl", SMTP_SERVER, 587),
+    ]
+    last_err = None
+    for name, mode, host, port in candidates:
+        try:
+            if mode == "ssl":
+                server = smtplib.SMTP_SSL(host, port, timeout=30)
+            else:
+                server = smtplib.SMTP(host, port, timeout=30)
+                server.ehlo()
+                server.starttls()
+                server.ehlo()
+            server.login(SMTP_USERNAME, SMTP_PASSWORD)
+            server.sendmail(EMAIL_FROM, recipients, msg.as_string())
+            server.quit()
+            print(f"[OK] 邮件发送成功({name}) -> {', '.join(recipients)}")
+            return True
+        except Exception as e:
+            last_err = e
+            print(f"[WARN] 邮件通道 {name} 失败: {e}")
+    print(f"[ERROR] 邮件发送失败（全部通道）: {last_err}")
+    return False
 
 
 def save_to_supabase(session, notices, documents):
@@ -1374,9 +1389,9 @@ def _send_ai_summary(all_items, hours, label):
 
 
 def _wechat_send(content):
-    """发送企业微信markdown消息"""
+    """发送企业微信markdown消息，返回是否成功"""
     if not WECHAT_WEBHOOK:
-        return
+        return False
     try:
         resp = requests.post(
             WECHAT_WEBHOOK,
@@ -1386,9 +1401,42 @@ def _wechat_send(content):
         data = resp.json()
         if data.get("errcode") != 0:
             print(f"[ERROR] 企业微信推送失败: {data.get('errmsg', '')}")
+            return False
+        return True
     except Exception as e:
         print(f"[ERROR] 企业微信推送异常: {e}")
+        return False
 
+
+def _split_markdown(text, max_bytes=3500):
+    """按 UTF-8 字节数把 markdown 切成多段，优先在换行处切"""
+    NL = chr(10)
+    lines = text.split(NL)
+    chunks, cur, size = [], [], 0
+    for line in lines:
+        b = len((line + NL).encode("utf-8"))
+        if size + b > max_bytes and cur:
+            chunks.append(NL.join(cur))
+            cur, size = [], 0
+        cur.append(line)
+        size += b
+    if cur:
+        chunks.append(NL.join(cur))
+    out = []
+    for c in chunks:
+        if len(c.encode("utf-8")) <= max_bytes:
+            out.append(c)
+            continue
+        s = ""
+        for ch in c:
+            if len((s + ch).encode("utf-8")) > max_bytes:
+                out.append(s)
+                s = ch
+            else:
+                s += ch
+        if s:
+            out.append(s)
+    return [c for c in out if c.strip()]
 
 if __name__ == "__main__":
     main()
