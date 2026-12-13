@@ -946,6 +946,9 @@ def send_wechat(notices, documents):
 
 def send_email(subject, html_content):
     """发送邮件"""
+    if os.environ.get("SKIP_EMAIL") == "1":
+        print("[INFO] SKIP_EMAIL=1，跳过邮件（改由本机脚本发送）")
+        return True
     if not SMTP_USERNAME or not SMTP_PASSWORD or not EMAIL_FROM:
         print("[WARN] 邮件配置不完整，跳过发送")
         return False
