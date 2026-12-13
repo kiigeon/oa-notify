@@ -438,6 +438,9 @@ def fetch_content(session, url):
     """抓取通知/公文详情页正文+附件文本"""
     if not url:
         return ""
+    if "cas.ncjti.edu.cn:81" in url:
+        # 旧OA的SSO入口跳内网(172.16.40.x)，公网不可达，直接跳过，避免白等超时
+        return ""
     try:
         full_url = url if url.startswith("http") else f"https://my.ncjti.edu.cn{url}"
         timeout = 60 if "sso.zf" in full_url else 30
@@ -1089,6 +1092,9 @@ def backfill_content(session):
                 content = item.get("content", "") or ""
                 url = item.get("url", "")
                 if not url:
+                    continue
+                if "cas.ncjti.edu.cn:81" in url:
+                    # 旧OA链接公网不可达，跳过补抓
                     continue
                 # content为空
                 if not content:
